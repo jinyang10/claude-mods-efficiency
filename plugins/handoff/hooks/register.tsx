@@ -1,4 +1,4 @@
-import type { EngineInterface, Register, SessionMessage } from 'claude-code'
+import type { EngineInterface, Register, RenderSurface, SessionMessage } from 'claude-code'
 
 import type { Panel, Step } from '../types'
 
@@ -111,6 +111,7 @@ let pending = false
 let snoozedTo = OFFER_AT
 let handoffText = ''
 let handoffPath = ''
+const handoffFileShown = () => handoffPath.replace(/^\/root|^\/home\/[^/]+|^\/Users\/[^/]+/, '~')
 let ticker: { cancel: () => void } | null = null
 let writeStartedAt = 0
 let writeMs = 0
@@ -530,13 +531,21 @@ async function note($: EngineInterface, text: string) {
   if (p) await setPanel($, { ...p, note: text })
 }
 
-async function copy($: EngineInterface) {
+// Copies through the surface the person pressed on ($.ui.copy): that works in a local terminal and
+// in apps that support it, and is the only route that can reach the person's own clipboard when the
+// session runs in the cloud. The machine's clipboard tool is a fallback for older local setups.
+async function copy($: EngineInterface, surface?: RenderSurface) {
   if (!handoffText) return
-  // Windows: Set-Clipboard, fed base64 so smart quotes and dashes survive (clip.exe reads the console code page).
-  const r = (await isWin($))
-    ? await ps($, 'Set-Clipboard -Value ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([Console]::In.ReadToEnd().Trim())))', {}, { stdin: b64(handoffText) })
-    : await $.process.run(['pbcopy'], { stdin: handoffText })
-  await note($, r.exitCode === 0 ? `Copied. Paste it into a new chat with ${win ? 'Ctrl+V' : '⌘V'}.` : 'Copy failed. Use Open file instead.')
+  const r = await $.ui.copy({ text: handoffText, surface }).catch(() => ({ isCopied: false as const, reason: 'no-clipboard' as const }))
+  if (r.isCopied) return note($, 'Copied. Paste it into a new chat.')
+  if (r.reason === 'unanswered') return note($, 'Sent to your clipboard, but the app did not confirm. If pasting gives nothing, ask Claude to show the handoff.')
+  try {
+    const t = (await isWin($))
+      ? await ps($, 'Set-Clipboard -Value ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([Console]::In.ReadToEnd().Trim())))', {}, { stdin: b64(handoffText) })
+      : await $.process.run(['pbcopy'], { stdin: handoffText })
+    if (t.exitCode === 0) return note($, 'Copied. Paste it into a new chat.')
+  } catch { /* no clipboard tool here, e.g. a cloud container */ }
+  await note($, `Copy is not available here (cloud chats can't reach your clipboard yet). Ask Claude: "show the handoff" and copy it from the chat. Saved at ${handoffFileShown()}.`)
 }
 
 async function petAlive($: EngineInterface) {
@@ -727,7 +736,7 @@ export const register: Register = on => {
     return { element: e.element }
   })
   on('ui.press', { plugin: 'handoff', element: 'copy' }, async ($, e) => {
-    await copy($)
+    await copy($, e.surface)
     return { element: e.element }
   })
   on('ui.press', { plugin: 'handoff', element: 'start' }, async ($, e) => {
@@ -735,7 +744,10 @@ export const register: Register = on => {
     return { element: e.element }
   })
   on('ui.press', { plugin: 'handoff', element: 'open' }, async ($, e) => {
-    if (handoffPath) await openWith($, handoffPath)
+    if (handoffPath) {
+      const r = await openWith($, handoffPath).catch(() => ({ exitCode: 1 }))
+      if (r.exitCode !== 0) await note($, `Can't open files on this machine from here (cloud chat). Ask Claude: "show the handoff". Saved at ${handoffFileShown()}.`)
+    }
     return { element: e.element }
   })
   on('ui.press', { plugin: 'handoff', element: 'close' }, async ($, e) => {
